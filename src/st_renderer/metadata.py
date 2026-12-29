@@ -97,13 +97,20 @@ def load_scene_metadata(path: str | Path):
         raw_ego_poses = load_json_member(archive, "ego_pose")
         raw_boxes = load_json_member(archive, "bounding_box")
         offsets = load_json_member(archive, "object_offset")
+        has_ppisp = "ppisp" in archive.files
 
     dataset = scene["dataset"]
     scene_name = str(scene["scene_name"])
     timestamp_range = [int(timestamp) for timestamp in scene["timestamp_range"]]
 
     dynamic, static = _load_bounding_boxes(raw_boxes, timestamp_range, _DYNAMIC_SPEED[dataset])
-    _apply_object_offsets(dynamic | static, offsets)
+    boxes = dynamic | static
+    if has_ppisp:
+        # EasyDrive exports one offset entry per trained object in checkpoint order.
+        # The new training split includes a different set of moving objects.
+        dynamic = {key: boxes[key] for key in offsets}
+        static = {key: box for key, box in boxes.items() if key not in offsets}
+    _apply_object_offsets(boxes, offsets)
 
     return SceneMetadata(
         dataset=dataset,

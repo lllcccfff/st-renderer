@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -28,9 +29,16 @@ class SimulatorInterface:
         root=None,
         zNear=0.0001,
         zFar=1000,
+        ground_dir=None,
+        use_ppisp=False,
     ):
         self.dataset = dataset
+        self.use_ppisp = use_ppisp
         self.root = Path(_DEFAULT_ROOTS[dataset] if root is None else root).expanduser().resolve()
+        self.ground_dir = (
+            Path(ground_dir).expanduser().resolve() if ground_dir is not None
+            else self.root / "ground" if dataset == "waymo" else None
+        )
         self.zNear = zNear
         self.zFar = zFar
         self.scene_data = {}
@@ -47,7 +55,11 @@ class SimulatorInterface:
         metadata = load_scene_metadata(self._scene_path(scene_name))
         self.scene_data[scene_name] = metadata
         trackings = metadata.bounding_boxes | metadata.static_bounding_boxes
-        ground = self.root / "ground" / f"{scene_name}.obj" if self.dataset == "waymo" else None
+        ground = (self.ground_dir or self.root / "ground") / f"{scene_name}.obj"
+        if not ground.is_file():
+            if self.ground_dir is not None:
+                raise FileNotFoundError(ground)
+            ground = None
         return (
             list(metadata.timestamp_range),
             metadata.cameras,
@@ -63,12 +75,21 @@ class SimulatorInterface:
         metadata = self.scene_data[scene_name]
         with np.load(self._scene_path(scene_name), allow_pickle=False) as archive:
             validate_archive_version(archive)
-            background = io.BytesIO(archive["background"].tobytes())
+            if self.use_ppisp and "ppisp" not in archive.files:
+                raise ValueError(f"Scene {scene_name} has no PPISP checkpoint")
+            background = archive["background"].tobytes()
             objects = io.BytesIO(archive["objects"].tobytes())
             skymap = io.BytesIO(archive["skymap"].tobytes())
+            ppisp = io.BytesIO(archive["ppisp"].tobytes()) if self.use_ppisp else None
 
         self.scene_model = StreetGaussianScene(metadata.timestamp_range, metadata.bounding_boxes)
-        self.scene_model.load_model(background, objects, skymap)
+        if ppisp is not None:
+            self.scene_model.load_ppisp(ppisp, tuple(metadata.cameras))
+        # plyfile needs a real descriptor to memory-map the binary vertex array.
+        with tempfile.TemporaryFile(mode="w+b", dir="/tmp") as stream:
+            stream.write(background)
+            stream.seek(0)
+            self.scene_model.load_model(stream, objects, skymap)
         if metadata.map_id is None:
             return None
         return self._load_map(metadata.map_id)
@@ -136,7 +157,7 @@ class SimulatorInterface:
         rays = pixels @ torch.linalg.inv(K).transpose(-1, -2)
         self._camera_parameters = projections, rays / torch.norm(rays, dim=-1, keepdim=True), fovs
 
-    def render(self, K, H, W, extrinsics):
+    def render(self, K, H, W, extrinsics, *, camera_names=None):
         # Intrinsics are fixed for the loaded camera rig, like its pixel rays.
         if self._camera_parameters is None:
             self._init_camera_parameters(K, H, W)
@@ -159,7 +180,9 @@ class SimulatorInterface:
             }
             for camera_id in range(len(H))
         ]
-        return self.scene_model.render_batch(self.current_timestamp, cameras, rays, self.current_objects)
+        return self.scene_model.render_batch(
+            self.current_timestamp, cameras, rays, self.current_objects, camera_names=camera_names
+        )
 
     @staticmethod
     def _parse_ego_pose_data(trajectory, start_timestamp, end_timestamp):

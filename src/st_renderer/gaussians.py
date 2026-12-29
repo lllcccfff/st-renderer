@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import math
+
 import torch
 import numpy as np
 from plyfile import PlyData
@@ -10,10 +12,14 @@ def _tensor(value):
     return value.detach().to(device="cuda", dtype=torch.float32).contiguous()
 
 
-class GaussianModel:
-    def __init__(self, max_sh_degree):
-        self.max_sh_degree = max_sh_degree
+def sh_degree(count):
+    width = math.isqrt(count)
+    if width * width != count or not 1 <= width <= 4:
+        raise ValueError(f"Expected 1, 4, 9 or 16 spatial SH coefficients per channel, got {count}")
+    return width - 1
 
+
+class GaussianModel:
     @property
     def amount(self):
         return self._xyz.shape[0]
@@ -40,7 +46,13 @@ class GaussianModel:
         opacity = np.asarray(vertex["opacity"])[..., None]
         feature_dc = np.stack([np.asarray(vertex[f"f_dc_{index}"]) for index in range(3)], axis=1)[..., None]
         rest_names = sorted((item.name for item in vertex.properties if item.name.startswith("f_rest_")), key=lambda item: int(item.rsplit("_", 1)[1]))
-        feature_rest = np.stack([np.asarray(vertex[name]) for name in rest_names], axis=1).reshape(len(vertex), 3, (self.max_sh_degree + 1) ** 2 - 1)
+        if len(rest_names) % 3 or rest_names != [f"f_rest_{i}" for i in range(len(rest_names))]:
+            raise ValueError("Background PLY has incomplete RGB SH coefficients")
+        self.max_sh_degree = sh_degree(1 + len(rest_names) // 3)
+        feature_rest = np.empty((len(vertex), len(rest_names)), dtype=np.float32)
+        for index, name in enumerate(rest_names):
+            feature_rest[:, index] = vertex[name]
+        feature_rest = feature_rest.reshape(len(vertex), 3, len(rest_names) // 3)
         scale_names = sorted((item.name for item in vertex.properties if item.name.startswith("scale_")), key=lambda item: int(item.rsplit("_", 1)[1]))
         rotation_names = sorted((item.name for item in vertex.properties if item.name.startswith("rot")), key=lambda item: int(item.rsplit("_", 1)[1]))
         self._xyz = torch.tensor(xyz, dtype=torch.float32, device="cuda")
@@ -58,10 +70,8 @@ class GaussianBackground(GaussianModel):
 
 
 class GaussianObject(GaussianModel):
-    def __init__(self, bounding_box, max_sh_degree, max_sh_degree_t):
-        super().__init__(max_sh_degree)
+    def __init__(self, bounding_box):
         self.bounding_box = bounding_box.cuda()
-        self.max_sh_degree_t = max_sh_degree_t
 
     @property
     def id(self):
